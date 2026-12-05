@@ -461,6 +461,9 @@ void MachineWindow::delete_machine() {
 	}
 	scan_target_.reset();
 	pending_producer_ = nullptr;
+
+	// As upstream's Qt fix: hold the machine lock while the machine goes away.
+	std::lock_guard lock(machine_mutex_);
 	machine_.reset();
 }
 

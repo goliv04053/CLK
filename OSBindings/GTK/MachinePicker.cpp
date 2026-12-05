@@ -17,6 +17,7 @@
 #include "../../Analyser/Static/Amiga/Target.hpp"
 #include "../../Analyser/Static/AmstradCPC/Target.hpp"
 #include "../../Analyser/Static/AppleII/Target.hpp"
+#include "../../Analyser/Static/AppleIIgs/Target.hpp"
 #include "../../Analyser/Static/AtariST/Target.hpp"
 #include "../../Analyser/Static/Commodore/Target.hpp"
 #include "../../Analyser/Static/Enterprise/Target.hpp"
@@ -41,7 +42,6 @@ namespace {
 //
 // Machines and options follow the Mac version's picker (MachinePicker.xib and the
 // CSStaticAnalyser initialisers it calls), in the same order and with the same choices.
-// The Apple IIgs is omitted, as it is from the Mac version's release builds.
 
 struct Choice {
 	const char *label;		// Marked for translation with N_() where it isn't a proper name.
@@ -150,6 +150,28 @@ const std::vector<Machine> &catalogue() {
 					case 13:	target->disk_controller = Target::DiskController::ThirteenSector;	break;
 				}
 				target->has_mockingboard = values.flag("mockingboard");
+				return target;
+			}
+		},
+		{
+			"appleiigs", "Apple IIgs",
+			{
+				{Kind::Choice, "model", N_("Model"), {{"ROM 00", 0}, {"ROM 01", 1}, {"ROM 03", 2}}, 2},
+				{Kind::Choice, "memory", N_("Memory Size"), {{"256 KB", 256}, {"1 MB", 1024}, {"8 MB", 8192}}, 8192},
+			},
+			[](const Values &values) {
+				using Target = Analyser::Static::AppleIIgs::Target;
+				auto target = std::make_unique<Target>();
+				switch(values["model"]) {
+					case 0:		target->model = Target::Model::ROM00;	break;
+					case 1:		target->model = Target::Model::ROM01;	break;
+					default:	target->model = Target::Model::ROM03;	break;
+				}
+				switch(values["memory"]) {
+					case 256:	target->memory_model = Target::MemoryModel::TwoHundredAndFiftySixKB;	break;
+					case 1024:	target->memory_model = Target::MemoryModel::OneMB;						break;
+					default:	target->memory_model = Target::MemoryModel::EightMB;					break;
+				}
 				return target;
 			}
 		},
