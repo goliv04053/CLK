@@ -27,7 +27,10 @@ namespace Apple {
 	and provide the usual read/write interface for on-disk data.
 */
 struct IWMDrive: public Storage::Disk::Drive {
-	IWMDrive(int input_clock_rate, int number_of_heads) : Storage::Disk::Drive(input_clock_rate, number_of_heads) {}
+	IWMDrive(
+		const int input_clock_rate,
+		const int number_of_heads
+	) : Storage::Disk::Drive(input_clock_rate, number_of_heads) {}
 
 	enum Line: int {
 		CA0		= 1 << 0,
@@ -69,6 +72,9 @@ public:
 	/// Connects a drive to the IWM.
 	void set_drive(int slot, IWMDrive *);
 
+	/// @returns the currently active drive.
+	IWMDrive *drive();
+
 	/// Registers the currently-connected drives as @c Activity::Sources ;
 	/// the first will be declared 'Internal', the second 'External'.
 	void set_activity_observer(Activity::Observer *);
@@ -88,12 +94,42 @@ private:
 	int state_ = 0;
 
 	int active_drive_ = 0;
-	IWMDrive *drives_[2] = {nullptr, nullptr};
-	bool drive_is_rotating_[2] = {false, false};
+	struct DriveState {
+		IWMDrive *drive = nullptr;
+		bool needs_clocking = false;
+
+		Cycles cycles_until_disable;
+		bool enabled = false;
+
+		void run_for(const Cycles);
+		void disable(const Cycles delay) {
+			cycles_until_disable = delay;
+
+			if(!disable_timer_is_running()) {
+				disable();
+			}
+		}
+		void enable() {
+			enabled = true;
+			drive->set_enabled(true);
+			cycles_until_disable = Cycles(0);
+		}
+		bool disable_timer_is_running() const {
+			return cycles_until_disable > Cycles(0);
+		}
+
+	private:
+		void disable() {
+			cycles_until_disable = Cycles(0);
+			enabled = false;
+			if(drive) {
+				drive->set_enabled(false);
+			}
+		}
+	} drives_[2];
 
 	void set_component_prefers_clocking(ClockingHint::Source *, ClockingHint::Preference) final;
 
-	Cycles cycles_until_disable_;
 	uint8_t write_handshake_ = 0x80;
 
 	void access(int address);
@@ -116,6 +152,8 @@ private:
 
 	uint8_t sense();
 	void select_shift_mode();
+
+	void update_enabled();
 };
 
 }

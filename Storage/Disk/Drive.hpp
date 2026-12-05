@@ -32,8 +32,17 @@ public:
 		IBMRDY,
 	};
 
-	Drive(int input_clock_rate, int revolutions_per_minute, int number_of_heads, ReadyType rdy_type = ReadyType::ShugartRDY);
-	Drive(int input_clock_rate, int number_of_heads, ReadyType rdy_type = ReadyType::ShugartRDY);
+	Drive(
+		int input_clock_rate,
+		int revolutions_per_minute,
+		int number_of_heads,
+		ReadyType rdy_type = ReadyType::ShugartRDY
+	) noexcept;
+	Drive(
+		int input_clock_rate,
+		int number_of_heads,
+		ReadyType rdy_type = ReadyType::ShugartRDY
+	) noexcept;
 	virtual ~Drive();
 
 	Drive(const Drive &) = delete;
@@ -91,7 +100,14 @@ public:
 	void set_motor_on(bool);
 
 	/*!
-		@returns @c true if the motor on input is active; @c false otherwise. This does not necessarily indicate whether the drive is spinning, due to momentum.
+		An emulator fiction. Acts as if the motor were transiently enabled.
+		This primarily gives high-level disk loading implementations elsewhere a way to indicate activity.
+	*/
+	void activate_motor_transiently();
+
+	/*!
+		@returns @c true if the motor on input is active; @c false otherwise.
+		This does not necessarily indicate whether the drive is spinning, due to momentum.
 	*/
 	bool get_motor_on() const;
 
@@ -297,6 +313,7 @@ private:
 	Activity::Observer *observer_ = nullptr;
 	std::string drive_name_;
 	bool announce_motor_led_ = false;
+	void update_activity_observer();
 
 	// A rotating random data source.
 	uint64_t random_source_;

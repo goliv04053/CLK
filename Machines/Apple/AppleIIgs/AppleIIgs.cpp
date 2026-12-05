@@ -13,7 +13,9 @@
 #include "Video.hpp"
 #include "Sound.hpp"
 
+#include "Machines/Apple/AppleII/CardDecoder.hpp"
 #include "Machines/Apple/AppleII/Joystick.hpp"
+#include "Machines/Apple/AppleII/SCSICard.hpp"
 
 #include "Activity/Source.hpp"
 #include "Machines/MachineTypes.hpp"
@@ -27,28 +29,28 @@
 #include "Components/DiskII/MacintoshDoubleDensityDrive.hpp"
 #include "Components/DiskII/DiskIIDrive.hpp"
 
-#include "Outputs/Speaker/Implementation/CompoundSource.hpp"
-#include "Outputs/Speaker/Implementation/LowpassSpeaker.hpp"
+#include "Outputs/Log.hpp"
 
 #include "Machines/Utility/MemoryFuzzer.hpp"
 
 #include "ClockReceiver/JustInTime.hpp"
 
+#include "Storage/Disk/Encodings/AppleGCR/Addressing.hpp"
+#include "Storage/Disk/Encodings/AppleGCR/SegmentParser.hpp"
+#include "Storage/Disk/Track/TrackSerialiser.hpp"
+
 #include <cassert>
 #include <array>
 
-//
-// HEAVY WARNING: THIS IS INCOMPLETE AND VERY PROVISIONAL.
-//
-// You'll notice lots of random bits of debugging code sitting around but commented out.
-// Most of this will go when this machine is complete. Please look past the gross ugliness
-// of this code's intermediate state if you are able.
-//
-
 namespace {
+
+using Logger = Log::Logger<Log::Source::AppleIIGS>;
 
 constexpr int CLOCK_RATE = 14'318'180;
 constexpr int AUDIO_DIVIDER = 16;		// DOC clock rate is CLOCK_RATE / AUDIO_DIVIDER ~= 895 kHz.
+constexpr int ADB_DIVIDER = 4;			// ADB microcontroller clock rate is CLOCK_RATE / ADB_DIVIDER = 3,579,545 Hz.
+
+constexpr int SCSISlot = 7;				// Install the SCSI card in slot 7, for top priority when booting.
 
 // This is the first result that came up when searching for valid Apple IIgs BRAM states;
 // I'm unclear on its provenance.
@@ -78,7 +80,9 @@ namespace IIgs {
 
 class ConcreteMachine:
 	public Activity::Source,
+	public Apple::II::Card::Delegate,
 	public Apple::IIgs::Machine,
+	public Configurable::Device,
 	public MachineTypes::AudioProducer,
 	public MachineTypes::JoystickMachine,
 	public MachineTypes::MappedKeyboardMachine,
@@ -90,6 +94,12 @@ class ConcreteMachine:
 
 public:
 	ConcreteMachine(const Analyser::Static::AppleIIgs::Target &target, const ROMMachine::ROMFetcher &rom_fetcher) :
+		MachineTypes::MappedKeyboardMachine({
+			Inputs::Keyboard::Key::LeftShift, Inputs::Keyboard::Key::RightShift,
+			Inputs::Keyboard::Key::LeftOption, Inputs::Keyboard::Key::RightOption,
+			Inputs::Keyboard::Key::LeftMeta, Inputs::Keyboard::Key::RightMeta,
+		}),
+		model_(target.model),
 		m65816_(*this),
 		memory_(target.model >= Analyser::Static::AppleIIgs::Target::Model::ROM03),
 		iwm_(CLOCK_RATE / 2),
@@ -109,87 +119,45 @@ public:
 		using Target = Analyser::Static::AppleIIgs::Target;
 		ROM::Name system;
 		switch(target.model) {
-			case Target::Model::ROM00:	system = ROM::Name::AppleIIgsROM00;	break;
-			case Target::Model::ROM01:	system = ROM::Name::AppleIIgsROM01;	break;
-			default:					system = ROM::Name::AppleIIgsROM03;	break;
+			using enum Analyser::Static::AppleIIgs::Target::Model;
+			case ROM00:	system = ROM::Name::AppleIIgsROM00;	break;
+			case ROM01:	system = ROM::Name::AppleIIgsROM01;	break;
+			case ROM03:	system = ROM::Name::AppleIIgsROM03;	break;
+			default: __builtin_unreachable();
 		}
 		static constexpr ROM::Name characters = ROM::Name::AppleIIEnhancedECharacter;
 		static constexpr ROM::Name microcontroller = ROM::Name::AppleIIgsMicrocontrollerROM03;
 
 		ROM::Request request = ROM::Request(system) && ROM::Request(characters) && ROM::Request(microcontroller);
+
+		const bool has_scsi = target.scsi_controller != Analyser::Static::AppleIIgs::SCSIController::None;
+		if(has_scsi) {
+			request = request && Apple::II::SCSICard::rom_request();
+		}
+
 		auto roms = rom_fetcher(request);
 		if(!request.validate(roms)) {
 			throw ROMMachine::Error::MissingROMs;
 		}
 		rom_ = roms.find(system)->second;
 		video_->set_character_rom(roms.find(characters)->second);
-		adb_glu_->set_microcontroller_rom(roms.find(microcontroller)->second);
+		adb_glu_.set_microcontroller_rom(roms.find(microcontroller)->second);
 
-		// Run only the currently-interesting self test.
-//		rom_[0x36402] = 2;
-//		rom_[0x36403] = 0x7c;	// ROM_CHECKSUM	[working, when hacks like this are removed]
-//		rom_[0x36404] = 0x6c;
-//
-//		rom_[0x36403] = 0x82;	// MOVIRAM		[working]
-//		rom_[0x36404] = 0x67;
-//
-//		rom_[0x36403] = 0x2c;	// SOFT_SW		[working]
-//		rom_[0x36404] = 0x6a;
-//
-//		rom_[0x36403] = 0xe8;	// RAM_ADDR		[working]
-//		rom_[0x36404] = 0x6f;
-//
-//		rom_[0x36403] = 0xc7;	// FPI_SPEED	[working]
-//		rom_[0x36404] = 0x6a;
-//
-//		rom_[0x36403] = 0xd7;	// SER_TST		[broken]
-//		rom_[0x36404] = 0x68;
-//
-//		rom_[0x36403] = 0xdc;	// CLOCK		[broken]
-//		rom_[0x36404] = 0x6c;
-//
-//		rom_[0x36403] = 0x1b;	// BAT_RAM		[broken]
-//		rom_[0x36404] = 0x6e;
-//
-//		rom_[0x36403] = 0x11;	// FDB (/ADB?)	[broken]
-//		rom_[0x36404] = 0x6f;
-//
-//		rom_[0x36403] = 0x41;	// SHADOW_TST	[working]
-//		rom_[0x36404] = 0x6d;
-//
-//		rom_[0x36403] = 0x09;	// CUSTOM_IRQ	[broken?]
-//		rom_[0x36404] = 0x6b;
-//
-//		rom_[0x36403] = 0xf4;	// DOC_EXEC
-//		rom_[0x36404] = 0x70;
-//
-//		rom_[0x36403] = 0xab;	// ECT_SEQ
-//		rom_[0x36404] = 0x64;
-//
-//		rom_[0xfc146f] = rom_[0xfc1470] = 0xea;
-
-		size_t ram_size = 0;
-		switch(target.memory_model) {
-			case Target::MemoryModel::TwoHundredAndFiftySixKB:
-				ram_size = 256;
-			break;
-
-			case Target::MemoryModel::OneMB:
-				ram_size = 128 + 1024;
-			break;
-
-			case Target::MemoryModel::EightMB:
-				ram_size = 128 + 8 * 1024;
-			break;
-		}
+		const auto ram_size = [&]() -> size_t {
+			switch(target.memory_model) {
+				using enum Target::MemoryModel;
+				case TwoHundredAndFiftySixKB:	return 256;
+				case OneMB:						return 128 + 1024;
+				case EightMB:					return 128 + 8 * 1024;
+			}
+		} ();
 		ram_.resize(ram_size * 1024);
 
 		memory_.set_storage(ram_, rom_);
 		video_->set_internal_ram(&ram_[ram_.size() - 128*1024]);
 
 		// Attach drives to the IWM.
-		iwm_->set_drive(0, &drives35_[0]);
-		iwm_->set_drive(1, &drives35_[1]);
+		set_disk_select(0xff);
 
 		// Randomise RAM contents.
 		Memory::Fuzz(ram_);
@@ -202,17 +170,26 @@ public:
 		// Sync up initial values.
 		memory_.set_speed_register(speed_register_ ^ 0x80);
 
+		// Install SCSI card.
+		if(has_scsi) {
+			scsi_card_ = std::make_unique<Apple::II::SCSICard>(roms, double(CLOCK_RATE) / double(AUDIO_DIVIDER));
+			scsi_card_->set_delegate(this);
+
+			// Verify what this code otherwise assumes, that the SCSI card doesn't passively observe the bus.
+			assert(
+				!(scsi_card_->get_select_constraints() & Apple::II::Card::Select::None)
+			);
+		}
+
 		insert_media(target.media);
 	}
 
 	void run_for(const Cycles cycles) override {
 		m65816_.run_for(cycles);
-		adb_glu_.flush();
+		iwm_.flush();
 	}
 
-	void flush_output(int outputs) final {
-		iwm_.flush();
-
+	void flush_output(const int outputs) final {
 		if(outputs & Output::Video) {
 			video_.flush();
 		}
@@ -221,15 +198,16 @@ public:
 		}
 	}
 
-	void set_scan_target(Outputs::Display::ScanTarget *target) override {
+	void set_scan_target(Outputs::Display::ScanTarget *const target) override {
 		video_.get()->set_scan_target(target);
 	}
 
 	Outputs::Display::ScanStatus get_scaled_scan_status() const override {
-		return video_.get()->get_scaled_scan_status() * 2.0f;	// TODO: expose multiplier and divider via the JustInTime template?
+		// TODO: expose multiplier and divider via the JustInTime template?
+		return video_.get()->get_scaled_scan_status() * 2.0f;
 	}
 
-	void set_display_type(Outputs::Display::DisplayType display_type) final {
+	void set_display_type(const Outputs::Display::DisplayType display_type) final {
 		video_->set_display_type(display_type);
 	}
 
@@ -251,26 +229,37 @@ public:
 				drives525_[0].set_disk(media.disks[0]);
 			}
 		}
+
+		if(!media.mass_storage_devices.empty() && scsi_card_) {
+			scsi_card_->set_storage_device(media.mass_storage_devices[0]);
+		}
+
 		return true;
 	}
 
 	// MARK: Activity::Source
-	void set_activity_observer(Activity::Observer *observer) final {
+	void set_activity_observer(Activity::Observer *const observer) final {
 		drives35_[0].set_activity_observer(observer, "First 3.5\" Drive", true);
 		drives35_[1].set_activity_observer(observer, "Second 3.5\" Drive", true);
 		drives525_[0].set_activity_observer(observer, "First 5.25\" Drive", true);
 		drives525_[1].set_activity_observer(observer, "Second 5.25\" Drive", true);
+
+		if(scsi_card_) {
+			scsi_card_->set_activity_observer(observer);
+		}
 	}
 
 	// MARK: BusHandler.
-	forceinline Cycles perform_bus_operation(const CPU::WDC65816::BusOperation operation, const uint32_t address, uint8_t *const value) {
+	forceinline Cycles perform_bus_operation(
+		const CPU::WDC65816::BusOperation operation,
+		const uint32_t address,
+		uint8_t *const value
+	) {
 		const auto &region = memory_.region(address);
 		bool is_1Mhz = false;
 
 		if(operation == CPU::WDC65816::BusOperation::ReadVector && !(memory_.get_shadow_register()&0x40)) {
-			// I think vector pulls always go to ROM?
-			// That's slightly implied in the documentation, and doing so makes GS/OS boot, so...
-			// TODO: but is my guess above re: not doing that if IOLC shadowing is disabled correct?
+			// Vector pulls always go to ROM; GS/OS won't even boot otherwise.
 			assert(address <= 0xffff && address >= 0xffe4);
 			*value = rom_[rom_.size() - 65536 + address];
 		} else if(region.flags & MemoryMap::Region::IsIO) {
@@ -291,11 +280,7 @@ public:
 				break;
 				case Write(0xc029):
 					video_->set_new_video(*value);
-					assert(*value & 1);
-
-					// TODO: I think bits 7 and 0 might also affect the memory map.
-					// The descripton isn't especially clear — P.90 of the Hardware Reference.
-					// Revisit if necessary.
+					memory_.set_new_video_register(*value);
 				break;
 
 				// Video [and clock] interrupt register.
@@ -458,32 +443,36 @@ public:
 
 				// ADB and keyboard.
 				case Read(0xc000):
-					*value = adb_glu_->get_keyboard_data();
+					*value = adb_glu_.get_keyboard_data();
+					update_interrupts();
 				break;
 				case Read(0xc010):
-					*value = adb_glu_->get_any_key_down() ? 0x80 : 0x00;
+					*value = adb_glu_.get_any_key_down() ? 0x80 : 0x00;
 					[[fallthrough]];
 				case Write(0xc010):
-					adb_glu_->clear_key_strobe();
+					adb_glu_.clear_key_strobe();
 				break;
 
 				case Read(0xc024):
-					*value = adb_glu_->get_mouse_data();
+					*value = adb_glu_.get_mouse_data();
+					update_interrupts();
 				break;
 				case Read(0xc025):
-					*value = adb_glu_->get_modifier_status();
+					*value = adb_glu_.get_modifier_status();
 				break;
 				case Read(0xc026):
-					*value = adb_glu_->get_data();
+					*value = adb_glu_.get_data();
+					update_interrupts();
 				break;
 				case Write(0xc026):
-					adb_glu_->set_command(*value);
+					adb_glu_.set_command(*value);
 				break;
 				case Read(0xc027):
-					*value = adb_glu_->get_status();
+					*value = adb_glu_.get_status();
 				break;
 				case Write(0xc027):
-					adb_glu_->set_status(*value);
+					adb_glu_.set_status(*value);
+					update_interrupts();
 				break;
 
 				// The SCC.
@@ -508,11 +497,13 @@ public:
 				// These were all dealt with by the call to memory_.access.
 				// TODO: subject to read data? Does vapour lock apply?
 				case Read(0xc002): case Read(0xc003): case Read(0xc004): case Read(0xc005):
-				case Read(0xc006): case Read(0xc007): case Read(0xc008): case Read(0xc009): case Read(0xc00a): case Read(0xc00b):
+				case Read(0xc006): case Read(0xc007): case Read(0xc008): case Read(0xc009):
+				case Read(0xc00a): case Read(0xc00b):
 					*value = 0xff;
 				break;
 				case Write(0xc002): case Write(0xc003): case Write(0xc004): case Write(0xc005):
-				case Write(0xc006): case Write(0xc007): case Write(0xc008): case Write(0xc009): case Write(0xc00a): case Write(0xc00b):
+				case Write(0xc006): case Write(0xc007): case Write(0xc008): case Write(0xc009):
+				case Write(0xc00a): case Write(0xc00b):
 				break;
 
 				// Interrupt ROM addresses; Cf. P25 of the Hardware Reference.
@@ -525,17 +516,22 @@ public:
 
 				// Analogue inputs.
 				case Read(0xc061):
-					*value = (adb_glu_->get_command_button() || joysticks_.button(0)) ? 0x80 : 0x00;
+					*value = (adb_glu_.get_command_button() || joysticks_.button(0)) ? 0x80 : 0x00;
 					is_1Mhz = true;
 				break;
 
 				case Read(0xc062):
-					*value = (adb_glu_->get_option_button() || joysticks_.button(1)) ? 0x80 : 0x00;
+					*value = (adb_glu_.get_option_button() || joysticks_.button(1)) ? 0x80 : 0x00;
 					is_1Mhz = true;
 				break;
 
 				case Read(0xc063):
 					*value = joysticks_.button(2) ? 0x80 : 0x00;
+					is_1Mhz = true;
+				break;
+
+				case Read(0xc060):
+					*value = joysticks_.button(3) ? 0x80 : 0x00;
 					is_1Mhz = true;
 				break;
 
@@ -626,6 +622,9 @@ public:
 				// TODO: 0xc02c is "Addr for tst mode read of character ROM". So it reads... what?
 
 				// Slot select.
+				//
+				// Per the Hardware Reference, this affects only "that slot's ROM space ($Cnxx)";
+				// empirically I think it probably affects the $c0x0 area too.
 				case Read(0xc02d):
 					// b7: 0 = internal ROM code for slot 7;
 					// b6: 0 = internal ROM code for slot 6;
@@ -659,24 +658,11 @@ public:
 					*value = disk_select_;
 				break;
 				case Write(0xc031):
-					// b7: 0 = use head 0; 1 = use head 1.
-					// b6: 0 = use 5.25" disks; 1 = use 3.5".
-					disk_select_ = *value;
-					iwm_->set_select(*value & 0x80);
-
-					// Presumably bit 6 selects between two 5.25" drives rather than the two 3.5"?
-					if(*value & 0x40) {
-						iwm_->set_drive(0, &drives35_[0]);
-						iwm_->set_drive(1, &drives35_[1]);
-					} else {
-						iwm_->set_drive(0, &drives525_[0]);
-						iwm_->set_drive(1, &drives525_[1]);
-					}
+					set_disk_select(*value);
 				break;
 
 				// Addresses on other Apple II devices which do nothing on the GS.
 				case Read(0xc020): case Write(0xc020):	// Reserved for future system expansion.
-				case Read(0xc028): case Write(0xc028):	// ROMBANK; "not used in Apple IIGS".
 				case Read(0xc02a): case Write(0xc02a):	// Reserved for future system expansion.
 				case Read(0xc040): case Write(0xc040):	// Reserved for future system expansion.
 				case Read(0xc042): case Write(0xc042):	// Reserved for future system expansion.
@@ -693,6 +679,10 @@ public:
 				case Write(0xc07e):
 				break;
 
+				case Read(0xc028): case Write(0xc028):	// ROMBANK.
+					memory_.toggle_rom_bank();
+				break;
+
 				default:
 					// Update motor mask bits.
 					switch(address_suffix) {
@@ -707,31 +697,25 @@ public:
 					}
 
 					// Check for a card access.
-					if(address_suffix >= 0xc080 && address_suffix < 0xc800) {
-						// This is an abridged version of the similar code in AppleII.cpp from
-						// line 653; it would be good to factor that out and support cards here.
-						// For now just either supply the internal ROM or nothing as per the
-						// current card mask.
+					if(address_suffix >= 0xc090 && address_suffix < 0xd000) {
+						// TODO: (1) impute bit 3; (2) don't hard-code to a single card.
+						const auto selected = card_decoder_.access(uint16_t(address_suffix), card_mask_ & 0xf6);
 
-						size_t card_number = 0;
-						if(address_suffix >= 0xc100) {
-							/*
-								Decode the area conventionally used by cards for ROMs:
-									0xCn00 to 0xCnff: card n.
-							*/
-							card_number = (address_suffix - 0xc000) >> 8;
-						} else {
-							/*
-								Decode the area conventionally used by cards for registers:
-									C0n0 to C0nF: card n - 8.
-							*/
-							card_number = (address_suffix - 0xc080) >> 4;
-						}
-
-						const uint8_t permitted_card_mask_ = card_mask_ & 0xf6;
-						if(permitted_card_mask_ & (1 << card_number)) {
-							// TODO: Access an actual card.
-							assert(operation != CPU::WDC65816::BusOperation::ReadOpcode);
+						// Hard code SCSI card only.
+						if(selected.card == SCSISlot && scsi_card_) {
+							scsi_card_->perform_bus_operation(
+								selected.select,
+								is_read,
+								uint16_t(address_suffix),
+								value
+							);
+						} else if(selected.card != Apple::II::NoActiveCard) {
+							Logger::info().append(
+								"Attempted card %s: %04x; card %d",
+								is_read ? "read" : "write",
+								address_suffix,
+								selected.card
+							);
 							if(is_read) {
 								*value = 0xff;
 							}
@@ -739,8 +723,11 @@ public:
 							switch(address_suffix) {
 								default:
 									// Temporary: log _potential_ mistakes.
-									if((address_suffix < 0xc100 && address_suffix >= 0xc090) || (address_suffix < 0xc080)) {
-										printf("Internal card-area access: %04x\n", address_suffix);
+									if(
+										(address_suffix < 0xc100 && address_suffix >= 0xc090) ||
+										(address_suffix < 0xc080)
+									) {
+										Logger::info().append("Internal card-area access: %04x", address_suffix);
 									}
 									if(is_read) {
 										*value = rom_[rom_.size() - 65536 + address_suffix];
@@ -773,8 +760,11 @@ public:
 						}
 
 						if(address_suffix < 0xc080) {
-							// TODO: all other IO accesses.
-							printf("Unhandled IO %s: %04x\n", is_read ? "read" : "write", address_suffix);
+							Logger::info().append(
+								"Unhandled IO %s: %04x",
+								is_read ? "read" : "write",
+								address_suffix
+							);
 						}
 					}
 			}
@@ -786,6 +776,15 @@ public:
 
 			if(is_read(operation)) {
 				*value = memory_.read(region, address);
+
+				// Potentially trap entry into the routine that reads a sector via the IWM, switching to
+				// an instant high-level emulation of that if **and only if** the user opted in.
+				using BusOperation = CPU::WDC65816::BusOperation;
+				if(operation == BusOperation::ReadOpcode && address == read_sector_address_) [[unlikely]] {
+					if(read_sector()) {
+						*value = 0x60;		// i.e. RTS.
+					}
+				}
 			} else {
 				// Shadowed writes also occur "at 1Mhz".
 				// TODO: this is probably an approximation. I'm assuming that there's the ability asynchronously to post
@@ -812,7 +811,8 @@ public:
 		// In preparation for this test: the top bit of speed_register_ has been inverted,
 		// so 1 => 1Mhz, 0 => 2.8Mhz, and motor_flags_ always has that bit set.
 		if(is_1Mhz || (speed_register_ & motor_flags_)) {
-			// TODO: this is very implicitly linked to the video timing; make that overt somehow. Even if it's just with a redundant video setter at construction.
+			// TODO: this is very implicitly linked to the video timing; make that overt somehow.
+			// Even if it's just with a redundant video setter at construction.
 			const int current_length = 14 + 2*(slow_access_phase_ / 896);						// Length of cycle currently ongoing.
 			const int phase_adjust = (current_length - slow_access_phase_%14)%current_length;	// Amount of time to expand waiting until end of cycle, if not actually at start.
 			const int access_phase = (slow_access_phase_ + phase_adjust)%912;					// Phase at which access will begin.
@@ -833,7 +833,8 @@ public:
 			const int refresh = (fast_access_phase_ / 45) * bool(region.write) * 5;
 			duration = Cycles(5 + phase_adjust + refresh);
 		}
-		// TODO: lookup tables to avoid the above? LCM of the two phases is 22,800 so probably 912+50 bytes plus two counters.
+		// TODO: lookup tables to avoid the above? LCM of the two phases
+		// is 22,800 so probably 912+50 bytes plus two counters.
 		fast_access_phase_ = (fast_access_phase_ + duration.as<int>()) % 50;
 		slow_access_phase_ = (slow_access_phase_ + duration.as<int>()) % 912;
 
@@ -852,20 +853,41 @@ public:
 			update_interrupts();
 		}
 		iwm_ += duration;
-		adb_glu_ += duration;
 
+		// Ensure spin-down continues for whichever drives the IWM isn't connected to.
+		if(selected_35()) {
+			drives525_[0].run_for(duration);
+			drives525_[1].run_for(duration);
+		} else {
+			drives35_[0].run_for(duration);
+			drives35_[1].run_for(duration);
+		}
+
+		// TODO: a template, like JustInTimeActor, that merely maps a clock.
 		sound_cycles_ += duration;
 		const auto divided_sound_cycles = sound_cycles_.divide<Cycles>(AUDIO_DIVIDER);
 		if(divided_sound_cycles > Cycles(0)) {
 			sound_glu_.run_for(divided_sound_cycles);
 			update_interrupts();
+
+			if(scsi_card_) {
+				scsi_card_->run_for(divided_sound_cycles, 0);
+			}
 		}
+
+		adb_cycles_ += duration;
+		const auto divided_adb_cycles = adb_cycles_.divide<Cycles>(ADB_DIVIDER);
+		if(divided_adb_cycles > Cycles(0)) {
+			adb_glu_.run_for(divided_adb_cycles);
+			update_interrupts();
+		}
+
 		if(video_.did_flush()) {
 			update_interrupts();
 
 			const bool is_vertical_blank = video_.get()->get_is_vertical_blank(video_.time_since_flush());
-			if(is_vertical_blank != adb_glu_.get()->get_vertical_blank()) {
-				adb_glu_->set_vertical_blank(is_vertical_blank);
+			if(is_vertical_blank != adb_glu_.get_vertical_blank()) {
+				adb_glu_.set_vertical_blank(is_vertical_blank);
 			}
 		}
 
@@ -875,8 +897,12 @@ public:
 	}
 
 	void update_interrupts() {
-		// Update the interrupt line.
-		m65816_.set_irq_line(video_.get()->get_interrupt_line() || sound_glu_.interrupt());
+		m65816_.set_irq_line(
+			video_.get()->get_interrupt_line() ||
+			sound_glu_.interrupt() ||
+			adb_glu_.interrupt() ||
+			(scsi_card_ && scsi_card_->irq())
+		);
 	}
 
 	// MARK: - Input.
@@ -884,16 +910,16 @@ public:
 		return &keyboard_mapper_;
 	}
 
-	void set_key_state(uint16_t key, bool is_pressed) final {
-		adb_glu_.get()->keyboard().set_key_pressed(Apple::ADB::Key(key), is_pressed);
+	void set_key_state(const uint16_t key, const bool is_pressed) final {
+		adb_glu_.keyboard().set_key_pressed(Apple::ADB::Key(key), is_pressed);
 	}
 
 	void clear_all_keys() final {
-		adb_glu_.get()->keyboard().clear_all_keys();
+		adb_glu_.keyboard().clear_all_keys();
 	}
 
 	Inputs::Mouse &get_mouse() final {
-		return adb_glu_.get()->get_mouse();
+		return adb_glu_.get_mouse();
 	}
 
 	const std::vector<std::unique_ptr<Inputs::Joystick>> &get_joysticks() final {
@@ -901,6 +927,7 @@ public:
 	}
 
 private:
+	Analyser::Static::AppleIIgs::Target::Model model_;
 	CPU::WDC65816::Processor<ConcreteMachine, false> m65816_;
 	MemoryMap memory_;
 
@@ -920,16 +947,26 @@ private:
 
 	// MARK: - Other components.
 
+	// RTC.
 	Apple::Clock::ParallelClock clock_;
-	JustInTimeActor<Apple::IIgs::Video::Video, Cycles, 1, 2> video_;	// i.e. run video at 7Mhz.
-	JustInTimeActor<Apple::IIgs::ADB::GLU, Cycles, 1, 4> adb_glu_;		// i.e. 3,579,545Mhz.
-	Zilog::SCC::z8530 scc_;
-	JustInTimeActor<Apple::IWM, Cycles, 1, 2> iwm_;
 	Cycles cycles_since_clock_tick_;
+
+	// Video output.
+	JustInTimeActor<Apple::IIgs::Video::Video, Cycles, 1, 2> video_;	// i.e. run video at 7Mhz.
+
+	// SCC.
+	Zilog::SCC::z8530 scc_;
+
+	// Floppy disks.
+	JustInTimeActor<Apple::IWM, Cycles, 1, 2> iwm_;
 	Apple::Macintosh::DoubleDensityDrive drives35_[2];
 	Apple::Disk::DiskIIDrive drives525_[2];
 
-	// The audio parts.
+	// ADB.
+	Apple::IIgs::ADB::GLU adb_glu_;
+	Cycles adb_cycles_;
+
+	// Audio.
 	Apple::IIgs::Sound::GLU sound_glu_;
 	Cycles sound_cycles_;
 	Apple::IIgs::Sound::GLU *sound_glu() {
@@ -942,14 +979,202 @@ private:
 
 	// MARK: - Cards.
 
-	// TODO: most of cards.
 	uint8_t card_mask_ = 0x00;
 
 	bool test_mode_ = false;
 	uint8_t language_ = 0;
 	uint8_t disk_select_ = 0;
 
+	// Local copy of the interrupt mask, for returning if read.
 	uint8_t megaii_interrupt_mask_ = 0;
+
+	// SCSI card, which may or may not be used.
+	std::unique_ptr<Apple::II::SCSICard> scsi_card_;
+	Apple::II::CardDecoder<true> card_decoder_;
+
+	void card_did_change_interrupt_flags(Apple::II::Card &) override {
+		update_interrupts();
+	}
+	void card_did_change_select_constraints(Apple::II::Card &) override {}
+
+	// MARK: - Disk helpers and accelerated loading.
+
+	void set_disk_select(const uint8_t value) {
+		// b7: 0 = use head 0; 1 = use head 1.
+		// b6: 0 = use 5.25" disks; 1 = use 3.5".
+		disk_select_ = value;
+		iwm_->set_select(value & 0x80);
+
+		// Presumably bit 6 selects between two 5.25" drives rather than the two 3.5"?
+		if(selected_35()) {
+			iwm_->set_drive(0, &drives35_[0]);
+			iwm_->set_drive(1, &drives35_[1]);
+		} else {
+			iwm_->set_drive(0, &drives525_[0]);
+			iwm_->set_drive(1, &drives525_[1]);
+		}
+	}
+
+	bool selected_35() const {
+		return disk_select_ & 0x40;
+	}
+
+	static constexpr uint32_t DontLoadFastSentinel = 0xffff'ffff;
+	uint32_t read_sector_address_ = DontLoadFastSentinel;
+
+	/// @returns @c true if everything went successfully; @c false otherwise.
+	bool read_sector() {
+		using Register = CPU::WDC65816::Register;
+
+		// Preconditions: not emulation, with data bank and direct pointing where expected,
+		// and both memory[/register] size and index size flags set to indicate 8-bit operation.
+		if(m65816_.value_of(Register::EmulationFlag) != false) return false;
+		if(m65816_.value_of(Register::DataBank) != 0xe1) return false;
+		if(m65816_.value_of(Register::Direct) != 0) return false;
+		if(!selected_35()) return false;
+
+		static constexpr uint8_t RequiredFlags =
+			CPU::MOS6502Esque::Flag::MemorySize | CPU::MOS6502Esque::Flag::IndexSize;
+		if((m65816_.value_of(Register::Flags) & RequiredFlags) != RequiredFlags) return false;
+
+		// Check also that this is a read command.
+		const auto read = [&](const uint32_t address) {
+			const auto &region = memory_.region(address);
+			return memory_.read(region, address);
+		};
+		const auto write = [&](const uint32_t address, const uint8_t value) {
+			const auto &region = memory_.region(address);
+			return memory_.write(region, address, value);
+		};
+		const auto read24 = [&](const uint32_t address) {
+			return uint32_t(read(address) + (read(address + 1) << 8) + (read(address + 2) << 16));
+		};
+
+		const uint8_t command = read(0x45);
+		if(command != 1) return false;
+
+		//
+		// It is now established that this is a read sector command.
+		//
+		// Get the address of the source as drive and block, the in-memory address of the destination and
+		// determine whether tags are being requested in addition to the sector body.
+		//
+
+		const auto block = read24(0x48);
+		const int drive_number = read(0xe10f28) & 1;
+		const bool is_double_sided = read(uint32_t(0xe10f24 + drive_number)) & 0x80;
+
+		// Only ROM03 actually masks out the top bit.
+		const uint8_t tags_mask = model_ == Analyser::Static::AppleIIgs::Target::Model::ROM03 ? 0x80 : 0xff;
+		const bool include_tags = read(0xe10f51) & tags_mask;
+
+		auto destination = read24(0x42);
+
+		// Calculate on-disk track, sector and side.
+		using namespace Storage::Encodings;
+		const auto address = AppleGCR::address_from_block_35(int(block), is_double_sided);
+		iwm_.flush();
+		auto *iwm = iwm_.get();
+
+		// Select drive and enable (to ensure selection is complete).
+		iwm->read(0xc0ea + drive_number);
+		iwm->read(0xc0e9);		// Enable on.
+
+		// Select 3.5" drives and set side.
+		iwm->read(0xc0e0);		// CA0 off.
+		iwm->read(0xc0e2);		// CA1 off.
+		iwm->read(0xc0e5);		// CA2 on.
+		iwm->read(0xc0e6);		// LSTRB off.
+		set_disk_select(
+			(address.side ? 0x80 : 0x00) |
+			0x40
+		);
+		iwm->read(0xc0ed);		// Q6 on.
+		iwm->read(0xc0ee);		// Q6 off.
+		iwm->read(0xc0ec);		// Read mode.
+
+		// Seek to and grab the track.
+		auto *drive = iwm_.get()->drive();
+		const auto track = drive->step_to(Storage::Disk::HeadPosition(address.track));
+		drive->activate_motor_transiently();
+
+		// Disable drive again.
+		iwm->read(0xc0e8);		// Enable off.
+
+		// Update 0xe10f22 [ROM0/1] or 0xe10f3a [ROM3] + drive with the current cylinder number.
+		const auto drive_status = uint32_t(
+			drive_number + (model_ == Analyser::Static::AppleIIgs::Target::Model::ROM03 ? 0xe10f3a : 0xe10f22)
+		);
+		write(drive_status, uint8_t(address.track));
+
+		if(!track) {
+			return false;
+		}
+
+		// Serialise that according to the local data rate and parse for sectors.
+		const auto serialisation = Storage::Disk::track_serialisation(*track, AppleGCR::bit_length_35(address));
+		const auto sectors = AppleGCR::sectors_from_segment(serialisation);
+
+		// Search for sector.
+		for(auto &sector: sectors) {
+			if(sector.second.address.sector == address.sector) {
+				// Write either 512 or 524 bytes to the destination.
+				for(
+					auto data = sector.second.data.begin() + (include_tags ? 0 : 12);
+					data != sector.second.data.end();
+					++data
+				) {
+					write(destination++, *data);
+				}
+
+				// To indicate no error: zero out 0xe10f44 and 0xe10f4b, set A = 0 and clear carry.
+				auto a = m65816_.value_of(Register::A);
+				a &= ~0xff;
+				m65816_.set_value_of(Register::A, a);
+
+				auto flags = uint8_t(m65816_.value_of(Register::Flags));
+				flags &= ~CPU::MOS6502Esque::Flag::Carry;
+				m65816_.set_value_of(Register::Flags, flags);
+
+				write(0xe10f44, 0);
+				write(0xe10f4b, 0);
+
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	void set_should_fast_load(const bool fast_load) {
+		if(!fast_load) {
+			read_sector_address_ = DontLoadFastSentinel;
+			return;
+		}
+
+		switch(model_) {
+			using enum Analyser::Static::AppleIIgs::Target::Model;
+			case ROM00:	read_sector_address_ = 0xff686e;	break;
+			case ROM01:	read_sector_address_ = 0xff597a;	break;
+			case ROM03:	read_sector_address_ = 0xff3fc7;	break;
+			default: __builtin_unreachable();
+		}
+	}
+
+	// MARK: - Configuration options.
+
+	std::unique_ptr<Reflection::Struct> get_options() const final {
+		auto options = std::make_unique<Options>(Configurable::OptionsType::UserFriendly);
+		options->quick_load = read_sector_address_ != DontLoadFastSentinel;
+		return options;
+	}
+
+	void set_options(const std::unique_ptr<Reflection::Struct> &str) final {
+		const auto options = dynamic_cast<Options *>(str.get());
+		set_should_fast_load(options->quick_load);
+	}
+
+	// MARK: - Cards.
 };
 
 }

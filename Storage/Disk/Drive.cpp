@@ -21,7 +21,7 @@ Drive::Drive(
 	const int revolutions_per_minute,
 	const int number_of_heads,
 	const ReadyType rdy_type
-) :
+) noexcept :
 	Storage::TimedEventLoop(input_clock_rate),
 	available_heads_(number_of_heads),
 	ready_type_(rdy_type) {
@@ -46,7 +46,7 @@ Drive::Drive(
 	const int input_clock_rate,
 	const int number_of_heads,
 	const ReadyType rdy_type
-) : Drive(input_clock_rate, 300, number_of_heads, rdy_type) {}
+) noexcept : Drive(input_clock_rate, 300, number_of_heads, rdy_type) {}
 
 void Drive::set_rotation_speed(const float revolutions_per_minute) {
 	// Rationalise the supplied speed so that cycles_per_revolution_ is exact.
@@ -89,7 +89,7 @@ bool Drive::has_disk() const {
 
 ClockingHint::Preference Drive::preferred_clocking() const {
 	return (
-		!has_disk_ || (time_until_motor_transition == Cycles(0) && !disk_is_rotating_)
+		time_until_motor_transition == Cycles(0) && !disk_is_rotating_
 	) ? ClockingHint::Preference::None : ClockingHint::Preference::JustInTime;
 }
 
@@ -125,10 +125,10 @@ void Drive::step(const HeadPosition offset) {
 }
 
 std::shared_ptr<Track> Drive::step_to(const HeadPosition offset) {
-	HeadPosition old_head_position = head_position_;
+	const auto old_head_position = head_position_;
 	head_position_ = std::max(offset, HeadPosition(0));
 
-	if(disk_ && head_position_ != old_head_position) {
+	if(!track_ || (disk_ && head_position_ != old_head_position)) {
 		track_ = nullptr;
 		setup_track();
 	}
@@ -173,6 +173,16 @@ bool Drive::is_read_only() const {
 
 bool Drive::get_is_ready() const {
 	return is_ready_;
+}
+
+void Drive::activate_motor_transiently() {
+	if(motor_input_is_on_) {
+		return;
+	}
+
+	disk_is_rotating_ = true;
+	time_until_motor_transition = get_input_clock_rate() * 3;
+	update_activity_observer();
 }
 
 void Drive::set_motor_on(const bool motor_is_on) {
@@ -229,7 +239,7 @@ void Drive::run_for(const Cycles cycles) {
 			time_until_motor_transition -= cycles;
 		} else {
 			time_until_motor_transition = Cycles(0);
-			set_disk_is_rotating(!disk_is_rotating_);
+			set_disk_is_rotating(motor_input_is_on_);
 		}
 	}
 
@@ -481,12 +491,7 @@ bool Drive::is_writing() const {
 void Drive::set_disk_is_rotating(const bool is_rotating) {
 	disk_is_rotating_ = is_rotating;
 
-	if(observer_) {
-		observer_->set_drive_motor_status(drive_name_, disk_is_rotating_);
-		if(announce_motor_led_) {
-			observer_->set_led_status(drive_name_, disk_is_rotating_);
-		}
-	}
+	update_activity_observer();
 
 	if(!is_rotating) {
 		if(ready_type_ == ReadyType::ShugartRDY) {
@@ -506,15 +511,24 @@ void Drive::set_activity_observer(
 	observer_ = observer;
 	announce_motor_led_ = add_motor_led;
 	if(observer) {
-		// Take a copy of name.
 		drive_name_ = name;
-
 		observer->register_drive(drive_name_);
-		observer->set_drive_motor_status(drive_name_, disk_is_rotating_);
-
 		if(add_motor_led) {
 			observer->register_led(drive_name_);
-			observer->set_led_status(drive_name_, disk_is_rotating_);
 		}
+
+		update_activity_observer();
+	}
+}
+
+void Drive::update_activity_observer() {
+	if(!observer_) {
+		return;
+	}
+
+	const bool is_active = has_disk_ && disk_is_rotating_;
+	observer_->set_drive_motor_status(drive_name_, is_active);
+	if(announce_motor_led_) {
+		observer_->set_led_status(drive_name_, is_active);
 	}
 }
