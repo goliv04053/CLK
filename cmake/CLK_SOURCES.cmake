@@ -232,6 +232,7 @@ set(CLK_SOURCES
 	Storage/Disk/DiskImage/Formats/Utility/ImplicitSectors.cpp
 	Storage/Disk/DiskImage/Formats/WOZ.cpp
 	Storage/Disk/Drive.cpp
+	Storage/Disk/Encodings/AppleGCR/Addressing.cpp
 	Storage/Disk/Encodings/AppleGCR/Encoder.cpp
 	Storage/Disk/Encodings/AppleGCR/SegmentParser.cpp
 	Storage/Disk/Encodings/CommodoreGCR.cpp
@@ -307,9 +308,11 @@ if(CLK_UI STREQUAL "GTK")
 	list(APPEND CLK_SOURCES
 		OSBindings/GTK/AudioOutput.cpp
 		OSBindings/GTK/KeyboardMapper.cpp
+		OSBindings/GTK/MachinePicker.cpp
 		OSBindings/GTK/MachineRunner.cpp
 		OSBindings/GTK/MachineWindow.cpp
 		OSBindings/GTK/ROMs.cpp
+		OSBindings/GTK/Settings.cpp
 		OSBindings/GTK/main.cpp
 	)
 endif()

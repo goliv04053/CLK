@@ -11,7 +11,6 @@
 #include "Machines/Utility/MemoryFuzzer.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cassert>
 #include <cstdio>
 #include <numeric>
@@ -125,7 +124,6 @@ GLU::GLU(float clock_rate) noexcept : speaker_(clock_rate, 10'000) {
 }
 
 void GLU::set_data(const uint8_t data) {
-	data_ = data;
 	if(control_ & GLUControl::AccessRAM) {
 		ram_[address_] = data;
 	} else {
@@ -138,9 +136,9 @@ void GLU::set_data(const uint8_t data) {
 }
 
 void GLU::set_register(const uint16_t address, const uint8_t value) {
-	const auto oscillator_id = address_ & 0b0001'1111;
+	const auto oscillator_id = address & 0b0001'1111;
 	auto &oscillator = oscillators_[size_t(oscillator_id)];
-	switch(address_ & 0b1110'0000) {
+	switch(address & 0b1110'0000) {
 		case 0x00:	load_low(oscillator.velocity, value);		break;
 		case 0x20:	load_high(oscillator.velocity, value);		break;
 		case 0x40:	oscillator.volume = value;					break;
@@ -167,21 +165,12 @@ void GLU::set_register(const uint16_t address, const uint8_t value) {
 				break;
 				case 0xe1:
 					oscillator_count_ = 1 + ((value >> 1) & 31);
-
-					output_ = 0;
-					for(int c = 0; c < oscillator_count_; c++) {
-						output_ += oscillators_[size_t(c)].posted_output;
-					}
 				break;
 				case 0xe2:
 					/* Writing to the analogue to digital input definitely makes no sense. */
 				break;
 			}
 		break;
-	}
-
-	if(oscillator_id < oscillator_count_) {
-		update_output(oscillator);
 	}
 }
 
@@ -195,48 +184,48 @@ uint8_t GLU::data() {
 	//
 	// Hence the code below returns whatever is currently in data_ but enqueues the proper value for it for next
 	// time around if accessing RAM.
-	const auto data = [&] {
+	const auto result = data_;
+	data_ = [&]() -> uint8_t {
 		if(control_ & GLUControl::AccessRAM) {
-			const auto result = data_;
-			data_ = ram_[address_];
-			return result;
+			return ram_[address_];
 		} else {
 			auto &oscillator = oscillators_[address_ & 0b0001'1111];
 			switch(address_ & 0b1110'0000) {
-				case 0x00:	data_ = oscillator.velocity & 0xff;		break;
-				case 0x20:	data_ = oscillator.velocity >> 8;		break;
-				case 0x40:	data_ = oscillator.volume;				break;
-				case 0x60:	data_ = oscillator.sample;				break;
-				case 0x80:	data_ = oscillator.address;				break;
-				case 0xa0:	data_ = oscillator.control;				break;
-				case 0xc0:	data_ = oscillator.table_size;			break;
+				case 0x00:	return oscillator.velocity & 0xff;
+				case 0x20:	return oscillator.velocity >> 8;
+				case 0x40:	return oscillator.volume;
+				case 0x60:	return oscillator.sample;
+				case 0x80:	return oscillator.address;
+				case 0xa0:	return oscillator.control;
+				case 0xc0:	return oscillator.table_size;
 
 				default:
 					switch(address_ & 0xff) {
 						case 0xe0:
-							data_ = DOCInterrupt::no_interrupt();
-
-							// Find the first enabled oscillator signalling an interrupt.
-							if(interrupts_) {
-								const auto id = std::countr_zero(interrupts_);
-								data_ = DOCInterrupt::interrupt(uint8_t(id));
+							if(interrupter_) {
+								const auto id = *interrupter_;
 								clear_interrupt(id);
+								interrupter_ = std::nullopt;
+								return DOCInterrupt::interrupt(uint8_t(id));
+							} else {
+								return DOCInterrupt::no_interrupt();
 							}
-						break;
-						case 0xe1:	data_ = 0b11'00000'1 | uint8_t((oscillator_count_ - 1) << 1); 	break;
-						case 0xe2:	data_ = 128; 													break;
+
+						case 0xe1:	return 0b11'00000'1 | uint8_t((oscillator_count_ - 1) << 1);
+						case 0xe2:	return 128;
 							// Input audio is fixed at '128'.
+
+						default: return 0xff;
 					}
 				break;
 			}
-			return data_;
 		}
 	} ();
 
 	if(control_ & GLUControl::AddressAutoIncrement) {
 		++address_;
 	}
-	return data;
+	return result;
 }
 
 // MARK: - Time entry points.
@@ -254,14 +243,22 @@ void GLU::run_for(const Cycles duration) {
 	const auto cycles = duration.as<int>();
 
 	for(int c = 0; c < cycles; c++) {
-		const auto ensoniq = output_ / 8;
-		const auto volume = control_ & GLUControl::Volume;
-		const auto sample = std::clamp<int32_t>(
-			(ensoniq + toggle_) * volume,
-			std::numeric_limits<int16_t>::min(),
-			std::numeric_limits<int16_t>::max()
-		);
-		speaker_.push_back(int16_t(sample));
+		// Set the proportion of total available volume that is used by the DOC (as opposed to the toggle).
+		static constexpr int DocVolumeNumerator = 8;
+		static constexpr int DocVolumeDenominator = 9;
+		static_assert(DocVolumeDenominator > DocVolumeNumerator);
+
+		// ... implies the toggle numerator.
+		static constexpr int ToggleNumerator = DocVolumeDenominator - DocVolumeNumerator;
+
+		// Total divide will be the denominator * 15 to account for the GLU's volume control.
+		static constexpr int Denominator = DocVolumeDenominator * 15;
+
+		const int glu_volume = control_ & GLUControl::Volume;
+		const int numerator = ((toggle_ * ToggleNumerator) + (output_ * DocVolumeNumerator)) * glu_volume;
+		const auto mix = int16_t(numerator / Denominator);
+
+		speaker_.push_back(mix);
 
 		//
 		// Apple's documentation provides a frequency formula of:
@@ -271,7 +268,6 @@ void GLU::run_for(const Cycles duration) {
 		//
 		// My guess is therefore that at most one oscillator is updated per clock cycle.
 		//
-
 		++next_oscillator_;
 		if(next_oscillator_ >= oscillator_count_) {
 			next_oscillator_ = -2;
@@ -281,6 +277,22 @@ void GLU::run_for(const Cycles duration) {
 		}
 
 		auto &oscillator = oscillators_[size_t(next_oscillator_)];
+		if(oscillator.reset_next) {
+			oscillator.position = 0;
+			oscillator.reset_next = false;
+		}
+
+		// Sample before updating phase to ensure that straight after reset the first thing fetched really
+		// is the start of the sample.
+		const uint8_t sample = oscillator.latch_sample(ram_);
+		output_ = oscillator.scaled_output(next_oscillator_, sample);
+		if(!sample && (oscillator.control & OscillatorControl::InterruptEnabled)) {
+			set_interrupt(next_oscillator_);
+		} else {
+			// Try to bump the interrupt flag from this oscillator if already set.
+			// Only needed if the above test fails, since fresh sets are tested at that moment.
+			try_claim_interrupt(next_oscillator_);
+		}
 
 		// Don't do anything for halted oscillators.
 		if(oscillator.control & OscillatorControl::Halted) continue;
@@ -291,16 +303,14 @@ void GLU::run_for(const Cycles duration) {
 		// "The oscillator will halt when the halt bit is set or when a 0 is encountered in the table data."
 		// Apple documented this as being free-run behaviour only, but online commentary suggests it affects
 		// all oscillator modes. It also counts as end of sample.
-		oscillator.latch_sample(ram_);
+		oscillator.control |= sample ? 0 : OscillatorControl::Halted;
 
-		oscillator.control |= oscillator.sample ? 0 : OscillatorControl::Halted;
 		const bool overflow = WavetableSize::overflow(oscillator.table_size, oscillator.position);
-		const bool ended = overflow || !oscillator.sample;
 		oscillator.position &= WavetableSize::accumulator_mask(oscillator.table_size);
 
 		// "When an oscillator reaches the end of a wavetable and the enable interrupt (EI) bit for that oscillator has
 		// previously been set, the IRQ line and bit 7 of the Oscillator Interrupt register are then set"
-		if(ended && (oscillator.control & OscillatorControl::InterruptEnabled)) {
+		if(overflow && (oscillator.control & OscillatorControl::InterruptEnabled)) {
 			set_interrupt(next_oscillator_);
 		}
 
@@ -333,13 +343,15 @@ void GLU::run_for(const Cycles duration) {
 				// enabled on an odd-numbered oscillator. So implement that also.
 
 				if(next_oscillator_ & 1) {
-					pair().volume = oscillator.sample;
-					update_output(pair());
+					// Amplitude modulation.
+					const auto am_oscillator = size_t(next_oscillator_ + 1);
+					if(am_oscillator < oscillators_.size()) {
+						oscillators_[am_oscillator].volume = sample;
+					}
 				} else {
+					// Synchronised playback.
 					if(overflow) {
 						oscillator.position = pair().position = 0;
-						pair().control &= ~OscillatorControl::Halted;
-						update_output(pair());
 					}
 				}
 			break;
@@ -350,22 +362,13 @@ void GLU::run_for(const Cycles duration) {
 				// the end of its wavetable, it resets its accumulator to 0, sets its halt bit, and clears the halt
 				// bit of its mate."
 				if(overflow) {
-					oscillator.position = 0;
+					oscillator.reset_next = true;
 					oscillator.control |= OscillatorControl::Halted;
 					pair().control &= ~OscillatorControl::Halted;
-					update_output(pair());
 				}
 			break;
 		}
-
-		update_output(oscillator);
 	}
-}
-
-void GLU::update_output(Oscillator &oscillator) {
-	output_ -= oscillator.posted_output;
-	oscillator.posted_output = oscillator.scaled_output();
-	output_ += oscillator.posted_output;
 }
 
 bool GLU::interrupt() const {
@@ -374,32 +377,49 @@ bool GLU::interrupt() const {
 
 void GLU::set_interrupt(const int id) {
 	interrupts_ |= 1u << id;
+	if(!interrupter_.has_value()) {
+		interrupter_ = id;
+	}
 }
 
 void GLU::clear_interrupt(const int id) {
 	interrupts_ &= ~(1u << id);
 }
 
+void GLU::try_claim_interrupt(const int id) {
+	if(interrupter_.has_value()) {
+		return;
+	}
+	if(!(interrupts_ & (1u << id))) {
+		return;
+	}
+	interrupter_ = id;
+}
+
 // MARK: - Interface boilerplate.
 
-void GLU::set_control(const uint8_t control)	{	control_ = control & ~GLUControl::DOCBusy;	}
-uint8_t GLU::control() const					{	return control_;							}
-void GLU::set_address_low(const uint8_t low)	{	load_low(address_, low);					}
-uint8_t GLU::address_low() const				{	return address_ & 0xff;						}
-void GLU::set_address_high(const uint8_t high)	{	load_high(address_, high);					}
-uint8_t GLU::address_high() const				{	return address_ >> 8;						}
+void GLU::set_control(const uint8_t control)	{	control_ = control & ~GLUControl::DOCBusy;						}
+uint8_t GLU::control() const					{	return control_ | GLUControl::Volume | GLUControl::Reserved;	}
+void GLU::set_address_low(const uint8_t low)	{	load_low(address_, low);										}
+uint8_t GLU::address_low() const				{	return address_ & 0xff;											}
+void GLU::set_address_high(const uint8_t high)	{	load_high(address_, high);										}
+uint8_t GLU::address_high() const				{	return address_ >> 8;											}
 
 // MARK: - Update logic.
 
-void GLU::Oscillator::latch_sample(const uint8_t *const ram) {
-	sample = ram[WavetableSize::address(table_size, position, address)];
+uint8_t GLU::Oscillator::latch_sample(const uint8_t *const ram) {
+	const uint8_t value = ram[WavetableSize::address(table_size, position, address)];
+	if(value) sample = value;
+	return value;
 }
 
-int16_t GLU::Oscillator::scaled_output() const {
-	// Samples are unsigned 8-bit; scale to signed 16-bit.
-	//
+int16_t GLU::Oscillator::scaled_output(const int id, const uint8_t contribution) const {
 	// Halted channels do not contribute to the output.
-	// TODO: and neither do channels that are merely acting as an amplitude modulator.
 	if(control & OscillatorControl::Halted) return 0;
-	return int8_t(sample ^ 0x80) * volume;
+
+	// AM sources also do not contribute.
+	if((id & 1) && OscillatorControl::mode(control) == OscillatorControl::Mode::Sync) return 0;
+
+	// Samples are unsigned 8-bit; scale to signed 16-bit, minus some headroom for the toggle speaker.
+	return int8_t(contribution ^ 0x80) * volume;
 }
